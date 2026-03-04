@@ -3,7 +3,7 @@ import subprocess
 import sys
 import os
 
-def open_role_select(mode):
+def open_role_select(mode, current_user=None):
     root = tk.Tk()
     root.title("Choose Your Role")
     root.geometry("500x400")
@@ -36,7 +36,9 @@ def open_role_select(mode):
     def select_role(player_role):
         root.destroy()
         script_path = os.path.join(os.path.dirname(__file__), "pygame_game.py")
-        subprocess.Popen([sys.executable, script_path, mode, player_role])
+        # Pass current_user as 4th argument (empty string if not logged in)
+        user_arg = current_user if current_user else ""
+        subprocess.Popen([sys.executable, script_path, mode, player_role, user_arg])
 
     frame = tk.Frame(canvas, bg="#2C1810")
     canvas.create_window(250, 240, window=frame)
@@ -62,7 +64,7 @@ def open_role_select(mode):
     def go_back():
         root.destroy()
         import mode_select
-        mode_select.open_mode_select()
+        mode_select.open_mode_select(current_user=current_user)
 
     tk.Button(
         canvas,

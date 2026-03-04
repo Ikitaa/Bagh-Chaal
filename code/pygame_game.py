@@ -2,16 +2,36 @@ import pygame
 import sys
 import os
 import subprocess
+import numpy as np
 from game_logic import GameLogic
 from ai_logic import AIPlayer
+import sys as _sys
+import os as _os
+_sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+try:
+    from db_manager import save_game_result
+    import login_register as _lr
+except ImportError:
+    save_game_result = None
+    _lr = None
 
+pygame.mixer.pre_init(44100, -16, 2, 512)
 pygame.init()
+pygame.mixer.init(44100, -16, 2, 512)
 
-# ─── Constants ───────────────────────────────────────────────────────────────
-WIDTH, HEIGHT = 700, 780
-BOARD_SIZE = 5
-MARGIN = 90
-CELL = (WIDTH - 2 * MARGIN) // (BOARD_SIZE - 1)
+# ─── Auto-fit window to screen ───────────────────────────────────────────────
+_info        = pygame.display.Info()
+BOARD_SIZE   = 5
+PANEL_HEIGHT = 180                                   # fixed panel height
+# Window must fit within screen minus taskbar(~48px) + title bar(~32px)
+_max_total   = _info.current_h - 82
+_board_px    = min(int(_info.current_w * 0.88), _max_total - PANEL_HEIGHT)
+_board_px    = max(400, _board_px)
+WIDTH        = _board_px
+HEIGHT       = _board_px + PANEL_HEIGHT
+CELL         = (_board_px - _board_px // 5) // (BOARD_SIZE - 1)
+MARGIN       = (WIDTH - CELL * (BOARD_SIZE - 1)) // 2
+_usable      = _board_px
 
 SCREEN = pygame.display.set_mode((WIDTH, HEIGHT))
 pygame.display.set_caption("Bagh-Chaal  |  बाघ-चाल")
@@ -28,248 +48,338 @@ CAPTURE_COLOR = (220, 60, 60)
 BTN_COLOR     = (100, 55, 20)
 BTN_HOVER     = (140, 80, 30)
 BTN_TEXT      = (245, 218, 170)
+PAUSE_BG      = (20, 10, 5, 210)
+PAUSE_BOX     = (60, 35, 15)
+PAUSE_BORDER  = (200, 165, 80)
+CONTINUE_CLR  = (30, 110, 50)
+CONTINUE_HOV  = (40, 150, 70)
+RESTART_CLR   = (110, 80, 20)
+RESTART_HOV   = (150, 110, 30)
+EXIT_CLR      = (130, 30, 30)
+EXIT_HOV      = (170, 50, 50)
 
 # ─── Fonts ───────────────────────────────────────────────────────────────────
-font_large  = pygame.font.SysFont("Georgia", 22, bold=True)
-font_medium = pygame.font.SysFont("Georgia", 16)
-font_small  = pygame.font.SysFont("Arial", 13)
-font_btn    = pygame.font.SysFont("Georgia", 13, bold=True)
+_fs         = max(12, WIDTH // 34)
+font_large  = pygame.font.SysFont("Georgia", int(_fs * 1.4), bold=True)
+font_medium = pygame.font.SysFont("Georgia", int(_fs * 1.0))
+font_small  = pygame.font.SysFont("Arial",   int(_fs * 1.0))
+font_btn    = pygame.font.SysFont("Georgia", int(_fs * 0.9),  bold=True)
+font_pause  = pygame.font.SysFont("Georgia", int(_fs * 1.8),  bold=True)
+font_pbtn   = pygame.font.SysFont("Georgia", int(_fs * 1.0),  bold=True)
+
+# ─── Sound ───────────────────────────────────────────────────────────────────
+SAMPLE_RATE = 44100
+
+def to_stereo(wave):
+    return np.column_stack((wave, wave))
+
+def make_sound(freq, duration, shape="sine", volume=0.4, fade=True):
+    frames = int(SAMPLE_RATE * duration)
+    t = np.linspace(0, duration, frames, endpoint=False)
+    if shape == "sine":
+        wave = np.sin(2 * np.pi * freq * t)
+    elif shape == "square":
+        wave = np.sign(np.sin(2 * np.pi * freq * t))
+    elif shape == "tri":
+        wave = 2 * np.abs(2 * (t * freq - np.floor(t * freq + 0.5))) - 1
+    else:
+        wave = np.sin(2 * np.pi * freq * t)
+    if fade:
+        fl = min(int(SAMPLE_RATE * 0.05), frames)
+        wave[:fl]  *= np.linspace(0, 1, fl)
+        wave[-fl:] *= np.linspace(1, 0, fl)
+    return pygame.sndarray.make_sound(to_stereo((wave * volume * 32767).astype(np.int16)))
+
+def make_chord(freqs, duration, volume=0.3):
+    frames = int(SAMPLE_RATE * duration)
+    t      = np.linspace(0, duration, frames, endpoint=False)
+    wave   = sum(np.sin(2 * np.pi * f * t) for f in freqs) / len(freqs)
+    fl     = min(int(SAMPLE_RATE * 0.08), frames)
+    wave[:fl]  *= np.linspace(0, 1, fl)
+    wave[-fl:] *= np.linspace(1, 0, fl)
+    return pygame.sndarray.make_sound(to_stereo((wave * volume * 32767).astype(np.int16)))
+
+def make_fanfare(notes, vol=0.4):
+    frames = int(SAMPLE_RATE * 0.9)
+    t      = np.linspace(0, 0.9, frames, endpoint=False)
+    wave   = np.zeros(frames)
+    seg    = frames // len(notes)
+    for i, freq in enumerate(notes):
+        s, e   = i * seg, (i + 1) * seg
+        chunk  = np.sin(2 * np.pi * freq * t[s:e])
+        fl     = min(int(SAMPLE_RATE * 0.02), e - s)
+        chunk[-fl:] *= np.linspace(1, 0, fl)
+        wave[s:e]   += chunk
+    return pygame.sndarray.make_sound(to_stereo((wave / 2 * vol * 32767).astype(np.int16)))
+
+SND_PLACE   = make_sound(440, 0.08, shape="sine",   volume=0.35)
+SND_MOVE    = make_sound(330, 0.07, shape="tri",    volume=0.30)
+SND_SELECT  = make_sound(550, 0.05, shape="sine",   volume=0.20)
+SND_CAPTURE = make_chord([180, 220, 260], 0.25,     volume=0.50)
+SND_INVALID = make_sound(150, 0.10, shape="square", volume=0.20)
+SND_PAUSE   = make_sound(300, 0.06, shape="sine",   volume=0.15)
+SND_WIN     = make_fanfare([261, 329, 392, 523])
+SND_LOSE    = make_fanfare([392, 329, 261, 196])
+
+_win_sound_played = False
+
+def play(sound):
+    try: sound.play()
+    except: pass
+
+# ─── Piece drawing ────────────────────────────────────────────────────────────
+PIECE_R = max(6, int(CELL * 0.18))
+
+def make_tiger_surface():
+    size = PIECE_R * 2 + 4
+    surf = pygame.Surface((size, size), pygame.SRCALPHA)
+    cx = cy = size // 2
+    pygame.draw.circle(surf, (200, 40,  40),  (cx, cy), PIECE_R)
+    pygame.draw.circle(surf, (240, 90,  90),  (cx, cy), int(PIECE_R * 0.70))
+    for dx in [-int(PIECE_R*0.30), 0, int(PIECE_R*0.30)]:
+        pygame.draw.line(surf, (140, 15, 15),
+                         (cx+dx, cy - int(PIECE_R*0.55)),
+                         (cx+dx + int(PIECE_R*0.15), cy + int(PIECE_R*0.55)), 2)
+    eo = int(PIECE_R * 0.32)
+    pygame.draw.circle(surf, (255, 220, 0), (cx - eo, cy - int(PIECE_R*0.20)), max(2, PIECE_R//6))
+    pygame.draw.circle(surf, (255, 220, 0), (cx + eo, cy - int(PIECE_R*0.20)), max(2, PIECE_R//6))
+    pygame.draw.circle(surf, (0, 0, 0),     (cx - eo, cy - int(PIECE_R*0.20)), max(1, PIECE_R//12))
+    pygame.draw.circle(surf, (0, 0, 0),     (cx + eo, cy - int(PIECE_R*0.20)), max(1, PIECE_R//12))
+    pygame.draw.circle(surf, (100, 10, 10), (cx, cy), PIECE_R, 2)
+    return surf
+
+def make_goat_surface():
+    size = PIECE_R * 2 + 4
+    surf = pygame.Surface((size, size), pygame.SRCALPHA)
+    cx = cy = size // 2
+    pygame.draw.circle(surf, (30,  130, 30),  (cx, cy), PIECE_R)
+    pygame.draw.circle(surf, (70,  180, 70),  (cx, cy), int(PIECE_R * 0.70))
+    ho = int(PIECE_R * 0.28)
+    pygame.draw.line(surf, (15, 80, 15),
+                     (cx - ho, cy - int(PIECE_R*0.45)),
+                     (cx - ho - int(PIECE_R*0.20), cy - int(PIECE_R*0.80)), 2)
+    pygame.draw.line(surf, (15, 80, 15),
+                     (cx + ho, cy - int(PIECE_R*0.45)),
+                     (cx + ho + int(PIECE_R*0.20), cy - int(PIECE_R*0.80)), 2)
+    eo = int(PIECE_R * 0.30)
+    pygame.draw.circle(surf, (255, 255, 255), (cx - eo, cy - int(PIECE_R*0.15)), max(2, PIECE_R//6))
+    pygame.draw.circle(surf, (255, 255, 255), (cx + eo, cy - int(PIECE_R*0.15)), max(2, PIECE_R//6))
+    pygame.draw.circle(surf, (0,   0,   0),   (cx - eo, cy - int(PIECE_R*0.15)), max(1, PIECE_R//12))
+    pygame.draw.circle(surf, (0,   0,   0),   (cx + eo, cy - int(PIECE_R*0.15)), max(1, PIECE_R//12))
+    pygame.draw.line(surf, (15, 80, 15),
+                     (cx, cy + int(PIECE_R*0.45)),
+                     (cx, cy + int(PIECE_R*0.75)), 2)
+    pygame.draw.circle(surf, (10, 80, 10), (cx, cy), PIECE_R, 2)
+    return surf
+
+TIGER_SURF = make_tiger_surface()
+GOAT_SURF  = make_goat_surface()
 
 # ─── Helpers ─────────────────────────────────────────────────────────────────
 def grid_to_pixel(r, c):
-    x = MARGIN + c * CELL
-    y = MARGIN + r * CELL
-    return x, y
+    return MARGIN + c * CELL, MARGIN + r * CELL
 
 def pixel_to_grid(px, py):
-    c = round((px - MARGIN) / CELL)
-    r = round((py - MARGIN) / CELL)
-    return r, c
+    return round((py - MARGIN) / CELL), round((px - MARGIN) / CELL)
 
 def is_valid_grid(r, c):
     return 0 <= r < BOARD_SIZE and 0 <= c < BOARD_SIZE
 
-# ─── Diagonal lines of the real Bagh-Chaal board ─────────────────────────────
-# These are the actual diagonal lines drawn on the board
-DIAGONAL_LINES = [
-    # Outer corner diagonals
+# ─── Board diagonal lines ─────────────────────────────────────────────────────
+DIAGONAL_LINES = list(set(tuple(sorted([a,b])) for a,b in [
     ((0,0),(2,2)), ((0,4),(2,2)), ((4,0),(2,2)), ((4,4),(2,2)),
-    # Inner cross diagonals through centre
     ((0,0),(4,4)), ((0,4),(4,0)),
-    # Mid diagonals
     ((0,2),(2,0)), ((0,2),(2,4)), ((4,2),(2,0)), ((4,2),(2,4)),
-    ((2,0),(4,2)), ((2,4),(4,2)),   # these are repeats but harmless
-]
+    ((2,0),(4,2)), ((2,4),(4,2)),
+]))
 
-# Deduplicate
-DIAGONAL_LINES = list(set(tuple(sorted([a,b])) for a,b in DIAGONAL_LINES))
-
-# ─── Button class ─────────────────────────────────────────────────────────────
+# ─── Button ───────────────────────────────────────────────────────────────────
 class Button:
-    def __init__(self, x, y, w, h, text):
-        self.rect = pygame.Rect(x, y, w, h)
-        self.text = text
+    def __init__(self, x, y, w, h, text, bg=None, hover=None):
+        self.rect  = pygame.Rect(x, y, w, h)
+        self.text  = text
+        self.bg    = bg    or BTN_COLOR
+        self.hover = hover or BTN_HOVER
 
-    def draw(self, surface):
-        mx, my = pygame.mouse.get_pos()
-        hovered = self.rect.collidepoint(mx, my)
-        color = BTN_HOVER if hovered else BTN_COLOR
-        pygame.draw.rect(surface, color, self.rect, border_radius=6)
-        pygame.draw.rect(surface, HEADER_COLOR, self.rect, 2, border_radius=6)
-        txt = font_btn.render(self.text, True, BTN_TEXT)
+    def draw(self, surface, font=None):
+        f = font or font_btn
+        hovered = self.rect.collidepoint(pygame.mouse.get_pos())
+        pygame.draw.rect(surface, self.hover if hovered else self.bg, self.rect, border_radius=8)
+        pygame.draw.rect(surface, PAUSE_BORDER, self.rect, 2, border_radius=8)
+        txt = f.render(self.text, True, BTN_TEXT)
         surface.blit(txt, (self.rect.centerx - txt.get_width()//2,
                            self.rect.centery - txt.get_height()//2))
 
     def is_clicked(self, event):
-        return (event.type == pygame.MOUSEBUTTONDOWN and
-                self.rect.collidepoint(event.pos))
+        return event.type == pygame.MOUSEBUTTONDOWN and self.rect.collidepoint(event.pos)
 
-# ─── Load or draw piece images ────────────────────────────────────────────────
-def make_tiger_surface(size):
-    surf = pygame.Surface((size, size), pygame.SRCALPHA)
-    r = size // 2
-    pygame.draw.circle(surf, (200, 40, 40), (r, r), r-2)
-    pygame.draw.circle(surf, (240, 80, 80), (r, r), r-6)
-    # Stripes
-    for i in range(3):
-        x = r - 8 + i * 8
-        pygame.draw.line(surf, (140, 20, 20), (x, r-12), (x+4, r+12), 2)
-    # Eyes
-    pygame.draw.circle(surf, (255, 220, 0), (r-7, r-5), 4)
-    pygame.draw.circle(surf, (255, 220, 0), (r+7, r-5), 4)
-    pygame.draw.circle(surf, (0, 0, 0), (r-7, r-5), 2)
-    pygame.draw.circle(surf, (0, 0, 0), (r+7, r-5), 2)
-    # Outline
-    pygame.draw.circle(surf, (100, 10, 10), (r, r), r-2, 2)
-    return surf
 
-def make_goat_surface(size):
-    surf = pygame.Surface((size, size), pygame.SRCALPHA)
-    r = size // 2
-    pygame.draw.circle(surf, (40, 140, 40), (r, r), r-2)
-    pygame.draw.circle(surf, (80, 180, 80), (r, r), r-6)
-    # Horns
-    pygame.draw.line(surf, (20, 90, 20), (r-6, r-r+6), (r-10, r-r), 3)
-    pygame.draw.line(surf, (20, 90, 20), (r+6, r-r+6), (r+10, r-r), 3)
-    # Eyes
-    pygame.draw.circle(surf, (255, 255, 255), (r-6, r-4), 4)
-    pygame.draw.circle(surf, (255, 255, 255), (r+6, r-4), 4)
-    pygame.draw.circle(surf, (0, 0, 0), (r-6, r-4), 2)
-    pygame.draw.circle(surf, (0, 0, 0), (r+6, r-4), 2)
-    # Beard
-    pygame.draw.line(surf, (20, 90, 20), (r, r+8), (r, r+14), 3)
-    # Outline
-    pygame.draw.circle(surf, (10, 80, 10), (r, r), r-2, 2)
-    return surf
+# ─── Menu popup (Continue / Restart / Exit) ───────────────────────────────────
+def draw_menu_popup(cont_btn, prst_btn, exit_btn):
+    """
+    Draws a centred popup with three action buttons.
+    The semi-transparent overlay dims the whole screen.
+    """
+    overlay = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
+    overlay.fill(PAUSE_BG)
+    SCREEN.blit(overlay, (0, 0))
 
-TIGER_SURF = make_tiger_surface(44)
-GOAT_SURF  = make_goat_surface(40)
+    bw = max(320, int(WIDTH * 0.46))
+    bh = max(290, int(HEIGHT * 0.37))
+    bx = WIDTH  // 2 - bw // 2
+    by = HEIGHT // 2 - bh // 2
 
-# ─── Draw board ───────────────────────────────────────────────────────────────
+    pygame.draw.rect(SCREEN, PAUSE_BOX,    (bx, by, bw, bh), border_radius=16)
+    pygame.draw.rect(SCREEN, PAUSE_BORDER, (bx, by, bw, bh), 3,  border_radius=16)
+
+    title = font_pause.render("☰  MENU", True, HEADER_COLOR)
+    SCREEN.blit(title, (WIDTH//2 - title.get_width()//2, by + int(bh * 0.07)))
+    pygame.draw.line(SCREEN, PAUSE_BORDER,
+                     (bx + 20, by + int(bh * 0.27)),
+                     (bx + bw - 20, by + int(bh * 0.27)), 1)
+
+    cont_btn.draw(SCREEN, font_pbtn)
+    prst_btn.draw(SCREEN, font_pbtn)
+    exit_btn.draw(SCREEN, font_pbtn)
+
+
+# ─── Draw functions ───────────────────────────────────────────────────────────
 def draw_board():
-    # Background
     SCREEN.fill(BG_COLOR)
-
-    # Board background rectangle
-    board_rect = pygame.Rect(MARGIN - 30, MARGIN - 30,
-                             CELL*4 + 60, CELL*4 + 60)
-    pygame.draw.rect(SCREEN, BOARD_COLOR, board_rect, border_radius=8)
-    pygame.draw.rect(SCREEN, LINE_COLOR, board_rect, 3, border_radius=8)
-
-    # Orthogonal grid lines
+    pad = int(CELL * 0.40)
+    board_rect = pygame.Rect(MARGIN - pad, MARGIN - pad,
+                             CELL * 4 + pad * 2, CELL * 4 + pad * 2)
+    pygame.draw.rect(SCREEN, BOARD_COLOR, board_rect, border_radius=10)
+    pygame.draw.rect(SCREEN, LINE_COLOR,  board_rect, 3,  border_radius=10)
     for i in range(BOARD_SIZE):
-        # Horizontal
-        pygame.draw.line(SCREEN, LINE_COLOR,
-                         grid_to_pixel(i, 0), grid_to_pixel(i, 4), 2)
-        # Vertical
-        pygame.draw.line(SCREEN, LINE_COLOR,
-                         grid_to_pixel(0, i), grid_to_pixel(4, i), 2)
-
-    # Diagonal lines (authentic Bagh-Chaal board pattern)
+        pygame.draw.line(SCREEN, LINE_COLOR, grid_to_pixel(i,0), grid_to_pixel(i,4), 2)
+        pygame.draw.line(SCREEN, LINE_COLOR, grid_to_pixel(0,i), grid_to_pixel(4,i), 2)
     for (r1,c1),(r2,c2) in DIAGONAL_LINES:
-        pygame.draw.line(SCREEN, LINE_COLOR,
-                         grid_to_pixel(r1, c1), grid_to_pixel(r2, c2), 2)
-
-    # Intersection dots
+        pygame.draw.line(SCREEN, LINE_COLOR, grid_to_pixel(r1,c1), grid_to_pixel(r2,c2), 2)
     for r in range(BOARD_SIZE):
         for c in range(BOARD_SIZE):
             x, y = grid_to_pixel(r, c)
-            pygame.draw.circle(SCREEN, DOT_COLOR, (x, y), 4)
+            pygame.draw.circle(SCREEN, DOT_COLOR, (x, y), max(3, CELL//25))
 
 def draw_valid_moves(valid_moves):
     for r, c in valid_moves:
         x, y = grid_to_pixel(r, c)
-        surf = pygame.Surface((30, 30), pygame.SRCALPHA)
-        pygame.draw.circle(surf, (100, 230, 100, 140), (15, 15), 13)
-        SCREEN.blit(surf, (x - 15, y - 15))
+        rad  = max(8, int(CELL * 0.22))
+        surf = pygame.Surface((rad*2, rad*2), pygame.SRCALPHA)
+        pygame.draw.circle(surf, (100, 230, 100, 150), (rad, rad), rad)
+        SCREEN.blit(surf, (x - rad, y - rad))
 
 def draw_pieces(game, selected):
+    half = TIGER_SURF.get_width() // 2
     for r in range(BOARD_SIZE):
         for c in range(BOARD_SIZE):
             piece = game.board[r][c]
-            if piece is None:
-                continue
+            if piece is None: continue
             x, y = grid_to_pixel(r, c)
-
             if selected == (r, c):
-                pygame.draw.circle(SCREEN, SELECT_COLOR, (x, y), 26, 4)
-
+                pygame.draw.circle(SCREEN, SELECT_COLOR, (x, y), PIECE_R + 6, 3)
             if piece == "tiger":
-                SCREEN.blit(TIGER_SURF, (x - 22, y - 22))
+                SCREEN.blit(TIGER_SURF, (x - half, y - half))
             elif piece == "goat":
-                SCREEN.blit(GOAT_SURF, (x - 20, y - 20))
+                gh = GOAT_SURF.get_width() // 2
+                SCREEN.blit(GOAT_SURF, (x - gh, y - gh))
 
-def draw_ui(game, mode, human_role, status_msg, back_btn, restart_btn):
-    # Top header
-    title_surf = font_large.render("BAGH-CHAAL  |  बाघ-चाल", True, HEADER_COLOR)
-    SCREEN.blit(title_surf, (WIDTH//2 - title_surf.get_width()//2, 14))
-
-    # Bottom panel
-    panel_y = MARGIN + CELL * 4 + 50
+def draw_ui(game, mode, human_role, status_msg, menu_btn, restart_btn):
+    panel_y = MARGIN + CELL * 4 + int(CELL * 0.45)
     pygame.draw.rect(SCREEN, (55, 30, 15), (0, panel_y, WIDTH, HEIGHT - panel_y))
     pygame.draw.line(SCREEN, HEADER_COLOR, (0, panel_y), (WIDTH, panel_y), 2)
 
-    # Status message
     status_surf = font_medium.render(status_msg, True, TEXT_COLOR)
     SCREEN.blit(status_surf, (WIDTH//2 - status_surf.get_width()//2, panel_y + 10))
 
-    # Goats info
     placed = 20 - game.goats_to_place
-    captured = game.goats_captured
-    info1 = f"Goats placed: {placed}/20    Goats captured: {captured}/5"
-    info_surf = font_small.render(info1, True, CAPTURE_COLOR)
-    SCREEN.blit(info_surf, (WIDTH//2 - info_surf.get_width()//2, panel_y + 35))
+    info   = f"Goats placed: {placed}/20     Goats captured: {game.goats_captured}/5"
+    SCREEN.blit(font_medium.render(info, True, CAPTURE_COLOR),
+                (WIDTH//2 - font_medium.size(info)[0]//2, panel_y + 44))
 
-    # Mode info
     mode_str = f"Mode: {'Two Player' if mode == 'two_player' else 'vs Computer'}   |   Role: {human_role}"
-    mode_surf = font_small.render(mode_str, True, (160, 120, 70))
-    SCREEN.blit(mode_surf, (WIDTH//2 - mode_surf.get_width()//2, panel_y + 56))
+    SCREEN.blit(font_medium.render(mode_str, True, (180, 140, 80)),
+                (WIDTH//2 - font_medium.size(mode_str)[0]//2, panel_y + 74))
 
-    # Legend
-    pygame.draw.circle(SCREEN, (200, 40, 40), (28, panel_y + 14), 7)
-    SCREEN.blit(font_small.render("Tiger", True, TEXT_COLOR), (40, panel_y + 8))
-    pygame.draw.circle(SCREEN, (40, 140, 40), (95, panel_y + 14), 7)
-    SCREEN.blit(font_small.render("Goat", True, TEXT_COLOR), (107, panel_y + 8))
+    dot_r = max(6, WIDTH // 90)
+    lx, ly = dot_r + 8, panel_y + 14
+    pygame.draw.circle(SCREEN, (200, 40, 40), (lx, ly), dot_r)
+    SCREEN.blit(font_medium.render("Bagh (Tiger)", True, TEXT_COLOR), (lx + dot_r + 6, ly - dot_r))
+    pygame.draw.circle(SCREEN, (40, 140, 40),  (lx, ly + dot_r * 3), dot_r)
+    SCREEN.blit(font_medium.render("Bakhra (Goat)", True, TEXT_COLOR),(lx + dot_r + 6, ly + dot_r * 2))
 
-    # Buttons
-    back_btn.draw(SCREEN)
+
+
+    menu_btn.draw(SCREEN)
     restart_btn.draw(SCREEN)
 
 def draw_winner(winner):
     overlay = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
-    overlay.fill((0, 0, 0, 160))
+    overlay.fill((0, 0, 0, 165))
     SCREEN.blit(overlay, (0, 0))
-
     if winner == "tiger":
-        msg1 = "🐯  TIGERS WIN!"
-        msg2 = "5 goats have been captured!"
-        color = (240, 80, 80)
+        msg1, msg2, color = "TIGERS WIN!", "5 goats have been captured!", (240, 80, 80)
     else:
-        msg1 = "🐐  GOATS WIN!"
-        msg2 = "All tigers are trapped!"
-        color = (80, 200, 80)
+        msg1, msg2, color = "GOATS WIN!", "All tigers are trapped!", (80, 200, 80)
+    wf = pygame.font.SysFont("Georgia", max(28, WIDTH//18), bold=True)
+    sf = pygame.font.SysFont("Georgia", max(16, WIDTH//34))
+    hf = pygame.font.SysFont("Arial",   max(13, WIDTH//46))
+    s1 = wf.render(msg1, True, color)
+    s2 = sf.render(msg2, True, TEXT_COLOR)
+    s3 = hf.render("R = Restart   |   Menu button = Options   |   Q = Quit", True, (180,150,100))
+    SCREEN.blit(s1, (WIDTH//2 - s1.get_width()//2, HEIGHT//2 - 80))
+    SCREEN.blit(s2, (WIDTH//2 - s2.get_width()//2, HEIGHT//2 - 30))
+    SCREEN.blit(s3, (WIDTH//2 - s3.get_width()//2, HEIGHT//2 + 20))
 
-    win_font = pygame.font.SysFont("Georgia", 36, bold=True)
-    sub_font = pygame.font.SysFont("Georgia", 20)
-    info_font = pygame.font.SysFont("Arial", 15)
-
-    s1 = win_font.render(msg1, True, color)
-    s2 = sub_font.render(msg2, True, TEXT_COLOR)
-    s3 = info_font.render("Press R to Restart  |  Click Back for Menu  |  Q to Quit", True, (180, 150, 100))
-
-    SCREEN.blit(s1, (WIDTH//2 - s1.get_width()//2, HEIGHT//2 - 70))
-    SCREEN.blit(s2, (WIDTH//2 - s2.get_width()//2, HEIGHT//2 - 20))
-    SCREEN.blit(s3, (WIDTH//2 - s3.get_width()//2, HEIGHT//2 + 30))
-
-
-# ─── Go back to menu ──────────────────────────────────────────────────────────
+# ─── Go to main menu ──────────────────────────────────────────────────────────
 def go_to_menu():
     pygame.quit()
     script_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "main_page.py")
     subprocess.Popen([sys.executable, script_path])
     sys.exit()
 
-
 # ─── Main game loop ───────────────────────────────────────────────────────────
-def run_game(mode, human_role):
-    game = GameLogic()
-    ai = AIPlayer(depth=3)
+def run_game(mode, human_role, current_user=None):
+    global _win_sound_played
+    _win_sound_played = False
 
-    selected = None
-    valid_moves = []
+    game = GameLogic()
+    ai   = AIPlayer(depth=3)
+
+    selected       = None
+    valid_moves    = []
     ai_wait_frames = 0
+    menu_open      = False          # ← replaces `paused`
 
     human_role_lower = human_role.lower()
-    computer_role = "tiger" if human_role_lower == "goat" else "goat"
+    computer_role    = "tiger" if human_role_lower == "goat" else "goat"
 
-    # Buttons in the bottom panel
-    panel_y = MARGIN + CELL * 4 + 50
-    back_btn    = Button(20,  panel_y + 82, 120, 34, "⬅  Back")
-    restart_btn = Button(155, panel_y + 82, 130, 34, "↺  Restart")
+    # ── Bottom bar buttons ────────────────────────────────────────────────────
+    panel_y  = MARGIN + CELL * 4 + int(CELL * 0.45)
+    _bh      = max(32, int(PANEL_HEIGHT * 0.22))
+    _bw      = max(120, int(WIDTH * 0.18))
+    # Anchor to bottom of window — always visible regardless of panel size
+    _by      = HEIGHT - _bh - 12
+
+    # "☰ Menu" button — opens the popup
+    menu_btn    = Button(int(WIDTH*0.03),         _by, _bw,     _bh, "☰  Menu")
+    restart_btn = Button(int(WIDTH*0.03)+_bw+12,  _by, _bw+20, _bh, "↺  Restart")
+
+    # ── Popup buttons (Continue / Restart / Exit) ─────────────────────────────
+    _pbw     = max(240, int(WIDTH * 0.38))
+    _pbh     = max(44,  int(HEIGHT * 0.060))
+    _pbx     = WIDTH  // 2 - _pbw // 2
+    _box_h   = max(290, int(HEIGHT * 0.37))
+    _box_top = HEIGHT // 2 - _box_h // 2
+    _spacing = _pbh + max(10, int(_box_h * 0.07))
+    _btn_top = _box_top + int(_box_h * 0.30)
+
+    cont_btn = Button(_pbx, _btn_top,                _pbw, _pbh, "▶   Continue",     CONTINUE_CLR, CONTINUE_HOV)
+    prst_btn = Button(_pbx, _btn_top + _spacing,     _pbw, _pbh, "↺   Restart Game", RESTART_CLR,  RESTART_HOV)
+    exit_btn = Button(_pbx, _btn_top + _spacing * 2, _pbw, _pbh, "✕   Exit to Menu", EXIT_CLR,     EXIT_HOV)
 
     def get_status():
-        if game.is_game_over():
-            return ""
+        if game.is_game_over(): return ""
         turn = game.turn
         if mode == "two_player":
             base = "🐯 Tiger's turn" if turn == "tiger" else "🐐 Goat's turn"
@@ -281,109 +391,150 @@ def run_game(mode, human_role):
                 if turn == "goat" and game.goats_to_place > 0:
                     return f"Your turn 🐐  —  Click empty square to place goat ({game.goats_to_place} left)"
                 return f"Your turn {'🐯' if turn == 'tiger' else '🐐'}  —  Click a piece to select"
-            else:
-                return "Computer is thinking..."
+            return "Computer is thinking..."
 
     clock = pygame.time.Clock()
 
     while True:
         clock.tick(30)
-        status_msg = get_status()
 
-        # Draw everything first
         draw_board()
-        if valid_moves:
+        if valid_moves and not menu_open:
             draw_valid_moves(valid_moves)
-        draw_pieces(game, selected)
-        draw_ui(game, mode, human_role, status_msg, back_btn, restart_btn)
+        draw_pieces(game, selected if not menu_open else None)
+        draw_ui(game, mode, human_role, get_status(), menu_btn, restart_btn)
+
         if game.is_game_over():
             draw_winner(game.winner)
+            if not _win_sound_played:
+                _win_sound_played = True
+                if mode == "two_player":
+                    play(SND_WIN)
+                else:
+                    play(SND_WIN if game.winner == human_role_lower else SND_LOSE)
+                # ── Save result to database ───────────────────────────────
+                try:
+                    if current_user and save_game_result:
+                        if mode == "two_player":
+                            result = "win" if game.winner == "tiger" else "loss"
+                            save_game_result(current_user, result, human_role_lower, mode, game.goats_captured)
+                        else:
+                            result = "win" if game.winner == human_role_lower else "loss"
+                            save_game_result(current_user, result, human_role_lower, mode, game.goats_captured)
+                        print(f"[DB] Saved: {current_user} {result} as {human_role_lower}")
+                except Exception as _e:
+                    print(f"[Save Error] {_e}")
+
+        # Draw menu popup on top of everything
+        if menu_open:
+            draw_menu_popup(cont_btn, prst_btn, exit_btn)
+
         pygame.display.flip()
 
-        # AI turn — wait 18 frames (~0.6s) so "thinking..." message renders first
-        if not game.is_game_over() and mode == "computer" and game.turn == computer_role:
+        # ── AI turn ───────────────────────────────────────────────────────────
+        if not menu_open and not game.is_game_over() and mode == "computer" and game.turn == computer_role:
             if ai_wait_frames < 18:
                 ai_wait_frames += 1
             else:
+                cap_before = game.goats_captured
                 move = ai.get_best_move(game)
                 if move:
                     from_pos, to_pos = move
                     if to_pos is None:
                         game.place_goat(*from_pos)
+                        play(SND_PLACE)
                     else:
                         game.move_piece(from_pos, to_pos)
+                        play(SND_CAPTURE if game.goats_captured > cap_before else SND_MOVE)
                 selected = None
                 valid_moves = []
                 ai_wait_frames = 0
 
-        # Events
+        # ── Events ────────────────────────────────────────────────────────────
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
-                pygame.quit()
-                sys.exit()
+                pygame.quit(); sys.exit()
 
             if event.type == pygame.KEYDOWN:
                 if event.key == pygame.K_q:
-                    pygame.quit()
-                    sys.exit()
-                if event.key == pygame.K_r:
-                    run_game(mode, human_role)
-                    return
+                    pygame.quit(); sys.exit()
+                if event.key == pygame.K_r and not menu_open:
+                    run_game(mode, human_role, current_user); return
+                if event.key == pygame.K_ESCAPE:
+                    menu_open = not menu_open
+                    play(SND_PAUSE)
 
-            if back_btn.is_clicked(event):
-                go_to_menu()
+            # ── Menu popup interactions ───────────────────────────────────────
+            if menu_open:
+                if cont_btn.is_clicked(event):
+                    menu_open = False
+                    play(SND_PAUSE)
+                elif prst_btn.is_clicked(event):
+                    run_game(mode, human_role, current_user); return
+                elif exit_btn.is_clicked(event):
+                    go_to_menu()
+                elif event.type == pygame.MOUSEBUTTONDOWN:
+                    # Click outside the popup box closes it
+                    _bw2 = max(320, int(WIDTH * 0.46))
+                    _bh2 = max(290, int(HEIGHT * 0.37))
+                    if not pygame.Rect(WIDTH//2 - _bw2//2, HEIGHT//2 - _bh2//2,
+                                       _bw2, _bh2).collidepoint(event.pos):
+                        menu_open = False
+                continue  # skip board clicks while popup is open
+
+            # ── Bottom bar ────────────────────────────────────────────────────
+            if menu_btn.is_clicked(event):
+                menu_open = True
+                play(SND_PAUSE)
+                selected = None; valid_moves = []
+                continue
 
             if restart_btn.is_clicked(event):
-                run_game(mode, human_role)
-                return
+                run_game(mode, human_role, current_user); return
 
+            # ── Board clicks ──────────────────────────────────────────────────
             if event.type == pygame.MOUSEBUTTONDOWN and not game.is_game_over():
                 px, py = event.pos
-                r, c = pixel_to_grid(px, py)
-
-                if not is_valid_grid(r, c):
-                    continue
+                r, c   = pixel_to_grid(px, py)
+                if not is_valid_grid(r, c): continue
 
                 is_human_turn = (mode == "two_player" or game.turn == human_role_lower)
-                if not is_human_turn:
-                    continue
+                if not is_human_turn: continue
 
                 current_turn = game.turn
 
-                # Goat placement phase
                 if current_turn == "goat" and game.goats_to_place > 0:
                     if mode == "two_player" or human_role_lower == "goat":
-                        game.place_goat(r, c)
-                        selected = None
-                        valid_moves = []
-
-                # Movement phase
+                        placed = game.place_goat(r, c)
+                        play(SND_PLACE if placed else SND_INVALID)
+                        selected = None; valid_moves = []
                 else:
                     if selected:
                         if (r, c) in valid_moves:
+                            cap_before = game.goats_captured
                             game.move_piece(selected, (r, c))
-                            selected = None
-                            valid_moves = []
+                            play(SND_CAPTURE if game.goats_captured > cap_before else SND_MOVE)
+                            selected = None; valid_moves = []
                         elif game.board[r][c] == current_turn:
+                            play(SND_SELECT)
                             selected = (r, c)
                             valid_moves = game.get_valid_moves(r, c)
                         else:
-                            selected = None
-                            valid_moves = []
+                            play(SND_INVALID)
+                            selected = None; valid_moves = []
                     else:
                         if game.board[r][c] == current_turn:
+                            play(SND_SELECT)
                             selected = (r, c)
                             valid_moves = game.get_valid_moves(r, c)
-
+                        else:
+                            play(SND_INVALID)
 
 # ─── Entry point ─────────────────────────────────────────────────────────────
 if __name__ == "__main__":
-    # Called from role_select.py: python pygame_game.py <mode> <player_role>
     if len(sys.argv) >= 3:
-        mode = sys.argv[1]
-        human_role = sys.argv[2]
+        mode, human_role = sys.argv[1], sys.argv[2]
+        current_user = sys.argv[3] if len(sys.argv) >= 4 and sys.argv[3] else None
     else:
-        mode = "two_player"
-        human_role = "Tiger"
-
-    run_game(mode, human_role)
+        mode, human_role, current_user = "two_player", "Tiger", None
+    run_game(mode, human_role, current_user)
