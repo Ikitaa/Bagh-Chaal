@@ -1,7 +1,6 @@
 BOARD_SIZE = 5
 
-# All valid diagonal connections on the Bagh-Chaal board
-# In real Bagh-Chaal, diagonals only exist at specific intersections
+# Valid diagonal connections on the real Bagh-Chaal board
 DIAGONAL_CONNECTIONS = {
     (0,0): [(1,1)],
     (0,2): [(1,1),(1,3)],
@@ -20,61 +19,61 @@ DIAGONAL_CONNECTIONS = {
 
 class GameLogic:
     def __init__(self):
-        self.board = [[None for _ in range(BOARD_SIZE)] for _ in range(BOARD_SIZE)]
-        self.turn = "goat"          # Goats always go first
-        self.goats_to_place = 20   # Phase 1: place all 20 goats
+        self.board          = [[None]*BOARD_SIZE for _ in range(BOARD_SIZE)]
+        self.turn           = "goat"
+        self.goats_to_place = 20
         self.goats_captured = 0
-        self.tigers = [(0,0),(0,4),(4,0),(4,4)]
+        self.tigers         = [(0,0),(0,4),(4,0),(4,4)]
         self.goats_on_board = []
-        self.winner = None
-
+        self.winner         = None
         for r, c in self.tigers:
             self.board[r][c] = "tiger"
 
     def get_neighbors(self, r, c):
-        """Get all valid adjacent positions (orthogonal + diagonal based on board rules)."""
+        """All valid adjacent points — orthogonal + diagonal where lines exist."""
         neighbors = []
-        # Orthogonal
         for dr, dc in [(-1,0),(1,0),(0,-1),(0,1)]:
             nr, nc = r+dr, c+dc
             if 0 <= nr < BOARD_SIZE and 0 <= nc < BOARD_SIZE:
                 neighbors.append((nr, nc))
-        # Diagonal (only where board lines exist)
         for nr, nc in DIAGONAL_CONNECTIONS.get((r,c), []):
             neighbors.append((nr, nc))
         return neighbors
 
     def get_valid_moves(self, r, c):
-        """Return list of valid destination squares for piece at (r,c)."""
+        """Valid destination squares for piece at (r,c)."""
         piece = self.board[r][c]
         if piece is None:
             return []
 
-        moves = []
+        moves     = []
         neighbors = self.get_neighbors(r, c)
 
         for nr, nc in neighbors:
             if self.board[nr][nc] is None:
+                # Normal move to empty square
                 moves.append((nr, nc))
+
             elif piece == "tiger" and self.board[nr][nc] == "goat":
-                # Check jump: continue in the same direction
-                dr, dc = nr - r, nc - c
-                jr, jc = nr + dr, nc + dc
+                # Potential jump — land two steps in the same direction
+                dr = nr - r
+                dc = nc - c
+                jr = nr + dr
+                jc = nc + dc
                 if 0 <= jr < BOARD_SIZE and 0 <= jc < BOARD_SIZE:
-                    # Jump must also be a valid neighbor direction
+                    # Landing square must be empty AND reachable from the goat square
                     if (jr, jc) in self.get_neighbors(nr, nc) and self.board[jr][jc] is None:
                         moves.append((jr, jc))
 
         return moves
 
     def get_all_valid_moves_for(self, piece_type):
-        """Get all (from, to) moves for all pieces of given type."""
-        all_moves = []
         pieces = self.tigers if piece_type == "tiger" else self.goats_on_board
+        moves  = []
         for pos in pieces:
             for dest in self.get_valid_moves(*pos):
-                all_moves.append((pos, dest))
-        return all_moves
+                moves.append((pos, dest))
+        return moves
 
     def move_piece(self, from_pos, to_pos):
         fr, fc = from_pos
@@ -87,17 +86,23 @@ class GameLogic:
         self.board[fr][fc] = None
         self.board[tr][tc] = piece
 
-        # Tiger captures by jumping
-        if piece == "tiger" and (abs(fr-tr) == 2 or abs(fc-tc) == 2 or
-                                  (abs(fr-tr) == 2 and abs(fc-tc) == 2)):
-            mr, mc = (fr+tr)//2, (fc+tc)//2
-            if self.board[mr][mc] == "goat":
-                self.board[mr][mc] = None
-                if (mr, mc) in self.goats_on_board:
-                    self.goats_on_board.remove((mr, mc))
-                self.goats_captured += 1
+        # ── Tiger capture check ──────────────────────────────────────────────
+        # A capture happens when a tiger moves exactly 2 steps in any direction.
+        # The midpoint must contain a goat.
+        if piece == "tiger":
+            dr = tr - fr
+            dc = tc - fc
+            # A jump is exactly 2 steps in one or both directions
+            if max(abs(dr), abs(dc)) == 2 and abs(dr) in (0, 2) and abs(dc) in (0, 2):
+                mr = fr + dr // 2
+                mc = fc + dc // 2
+                if self.board[mr][mc] == "goat":
+                    self.board[mr][mc] = None
+                    if (mr, mc) in self.goats_on_board:
+                        self.goats_on_board.remove((mr, mc))
+                    self.goats_captured += 1
 
-        # Update piece tracking
+        # ── Update piece lists ────────────────────────────────────────────────
         if piece == "tiger":
             if from_pos in self.tigers:
                 self.tigers.remove(from_pos)
@@ -112,7 +117,7 @@ class GameLogic:
         return True
 
     def place_goat(self, r, c):
-        """Place a goat on the board (Phase 1)."""
+        """Place a goat during Phase 1."""
         if self.board[r][c] is None and self.goats_to_place > 0 and self.turn == "goat":
             self.board[r][c] = "goat"
             self.goats_on_board.append((r, c))
@@ -123,14 +128,12 @@ class GameLogic:
         return False
 
     def check_winner(self):
-        # Tigers win if 5 or more goats captured
+        # Tigers win by capturing 5 goats (traditional rule)
         if self.goats_captured >= 5:
             self.winner = "tiger"
             return
-
-        # Goats win if all tigers are blocked
-        tiger_moves = self.get_all_valid_moves_for("tiger")
-        if len(tiger_moves) == 0:
+        # Goats win by blocking all tigers
+        if len(self.get_all_valid_moves_for("tiger")) == 0:
             self.winner = "goat"
 
     def is_game_over(self):
